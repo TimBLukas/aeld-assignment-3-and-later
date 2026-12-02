@@ -15,17 +15,24 @@
 #include <string.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 
-
 #define PORT        "9000"
-#define DATA_FILE   "/var/tmp/aesdsocketdata"
 #define BACKLOG     10
 #define CHUNK_SIZE  1024
+
+#ifndef USE_AESD_CHAR_DEVICE
+    #define USE_AESD_CHAR_DEVICE 1
+#endif
+
+#if USE_AESD_CHAR_DEVICE
+    #define DATA_FILE "/dev/aesdchar"
+#else
+    #define DATA_FILE "/var/tmp/aesdsocketdata"
+#endif
 
 static volatile sig_atomic_t g_exit_requested = 0;
 static pthread_mutex_t g_file_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -36,11 +43,9 @@ static void signal_handler(int sig)
     g_exit_requested = 1;
 }
 
-
 struct client_thread {
     pthread_t                   tid;
     int                         client_fd;
-    int                         file_fd;
     char                        ip[INET_ADDRSTRLEN];
     atomic_bool                 done;
     SLIST_ENTRY(client_thread)  entries;
@@ -51,10 +56,10 @@ SLIST_HEAD(thread_list, client_thread);
 /* write() until everything is written (handles short writes / EINTR) */
 static int write_all(int fd, const char *buf, size_t len)
 {
-    while (len > 0) 
+    while (len > 0)
     {
         ssize_t n = write(fd, buf, len);
-        if (n < 0) 
+        if (n < 0)
         {
             if (errno == EINTR)
                 continue;
@@ -69,10 +74,10 @@ static int write_all(int fd, const char *buf, size_t len)
 /* send() until everything is sent; a send timeout is retried unless we are shutting down */
 static int send_all(int sock, const char *buf, size_t len)
 {
-    while (len > 0) 
+    while (len > 0)
     {
         ssize_t n = send(sock, buf, len, MSG_NOSIGNAL);
-        if (n < 0) 
+        if (n < 0)
         {
             if (errno == EINTR)
                 continue;
@@ -86,37 +91,11 @@ static int send_all(int sock, const char *buf, size_t len)
     return 0;
 }
 
-/* Send the first `size` bytes of the data file. pread() takes an explicit offset,
-so threads sharing one fd cannot disturb each other's read position. */
-static int send_file(int sock, int file_fd, off_t size)
-{
-    char buf[CHUNK_SIZE];
-    off_t off = 0;
-
-    while (off < size)
-    {
-        size_t want = (size - off) < (off_t)sizeof(buf) ? (size_t)(size - off) : sizeof(buf);
-        ssize_t n = pread(file_fd, buf, want, off);
-        if (n < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        if (n == 0)
-            break;
-        if(send_all(sock, buf, (size_t)n) == -1)
-            return -1;
-        off += n;
-    }
-    return 0;
-}
-
 /* Append data to a growing heap buffer */
 static int buf_append(char **buf, size_t *len, size_t *cap,
                       const char *data, size_t data_len)
 {
-    if (*len + data_len > *cap) 
+    if (*len + data_len > *cap)
     {
         size_t new_cap = *cap ? *cap : CHUNK_SIZE;
         while (new_cap < *len + data_len)
@@ -132,79 +111,121 @@ static int buf_append(char **buf, size_t *len, size_t *cap,
     return 0;
 }
 
-/* Append one packet under the mutex and report the file size right after it */
-static int append_packet(int file_fd, const char *buf, size_t len, off_t *size_out)
+/* Store one packet, then send the entire stored history back to the client */
+static int process_packet(int client_fd, const char *packet, size_t len)
 {
-    struct stat st;
-    int rc = 0;
+    char chunk[CHUNK_SIZE];
+    char *history = NULL;
+    size_t hlen = 0, hcap = 0;
+    int fd;
+    int rc = -1;
 
     pthread_mutex_lock(&g_file_mutex);
-    if (write_all(file_fd, buf, len) == -1 || fstat(file_fd, &st) == -1)
-        rc = -1;
-    else
-        *size_out = st.st_size;
+
+#if USE_AESD_CHAR_DEVICE
+    fd = open(DATA_FILE, O_RDWR);                   /* fresh fd => f_pos starts at 0 */
+#else
+    fd = open(DATA_FILE, O_RDWR | O_CREAT | O_APPEND, 0644);
+#endif
+    if (fd == -1)
+    {
+        syslog(LOG_ERR, "open %s: %s", DATA_FILE, strerror(errno));
+        goto unlock;
+    }
+
+    if (write_all(fd, packet, len) == -1)
+    {
+        syslog(LOG_ERR, "write to %s failed: %s", DATA_FILE, strerror(errno));
+        goto close_fd;
+    }
+
+#if !USE_AESD_CHAR_DEVICE
+    /* O_APPEND moved the position to the end: rewind to read everything */
+    if (lseek(fd, 0, SEEK_SET) == -1)
+        goto close_fd;
+#endif
+
+    for (;;)
+    {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            syslog(LOG_ERR, "read from %s failed: %s", DATA_FILE, strerror(errno));
+            goto close_fd;
+        }
+        if (n == 0)
+            break;                                  /* end of history */
+        if (buf_append(&history, &hlen, &hcap, chunk, (size_t)n) == -1)
+            goto close_fd;
+    }
+    rc = 0;
+
+close_fd:
+    close(fd);
+unlock:
     pthread_mutex_unlock(&g_file_mutex);
+
+    if (rc == 0 && send_all(client_fd, history, hlen) == -1)
+    {
+        syslog(LOG_ERR, "sending data failed: %s", strerror(errno));
+        rc = -1;
+    }
+    free(history);
     return rc;
 }
 
 /* Receive packets (newline terminated) from one client until it disconnects */
-static int handle_client(int client_fd, int file_fd)
+static int handle_client(int client_fd)
 {
     char chunk[CHUNK_SIZE];
     char *packet = NULL;
     size_t len = 0, cap = 0;
     int ret = 0;
 
-    while (!g_exit_requested) 
+    while (!g_exit_requested)
     {
         ssize_t n = recv(client_fd, chunk, sizeof(chunk), 0);
         if (n == 0)
             break;                      /* client closed connection */
-        if (n < 0) {
+        if (n < 0)
+        {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                continue;               /* received timeout: re-check the exit flag */
+                continue;               /* receive timeout: re-check the exit flag */
             syslog(LOG_ERR, "recv failed: %s", strerror(errno));
             ret = -1;
             break;
         }
 
         size_t start = 0;
-        for (size_t i = 0; i < (size_t)n; i++) 
+        for (size_t i = 0; i < (size_t)n; i++)
         {
             if (chunk[i] != '\n')
                 continue;
-                
-            /* complete packet= buffered part + chunk[start..i] */
+
+            /* complete packet = buffered part + chunk[start..i] */
             if (buf_append(&packet, &len, &cap, chunk + start, i + 1 - start) == -1)
             {
-            	syslog(LOG_ERR, "malloc failed, discarding packet");
-            	len = 0;
-            	start = i + 1;
-            	continue;
+                syslog(LOG_ERR, "malloc failed, discarding packet");
+                len = 0;
+                start = i + 1;
+                continue;
             }
             start = i + 1;
-            
-            off_t size = 0;
-            if (append_packet(file_fd, packet, len, &size) == -1) 
+
+            if (process_packet(client_fd, packet, len) == -1)
             {
-            	syslog(LOG_ERR, "write to %s failed: %s", DATA_FILE, strerror(errno));
-            	ret = -1;
-            	goto out;	  
+                ret = -1;
+                goto out;
             }
             len = 0;
-                
-            if (send_file(client_fd, file_fd, size) == -1)
-            {
-            	syslog(LOG_ERR, "sending file failed: %s", strerror(errno));
-            	ret = -1;
-            	goto out;
-            }  
         }
 
         /* keep the incomplete tail for the next recv() */
-        if (start < (size_t)n) 
+        if (start < (size_t)n)
         {
-            if (buf_append(&packet, &len, &cap, chunk + start, (size_t)n - start) == -1) 
+            if (buf_append(&packet, &len, &cap, chunk + start, (size_t)n - start) == -1)
             {
                 syslog(LOG_ERR, "malloc failed, discarding partial packet");
                 len = 0;
@@ -221,13 +242,13 @@ static void *client_thread_fn(void *arg)
 {
     struct client_thread *t = arg;
 
-    /* 1s timeout so a blocked recv()/send() notices a shutdown request */
+    /* 1s timeouts so a blocked recv()/send() notices a shutdown request */
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(t->client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(t->client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    
-    syslog(LOG_INFO, "Accpepted connection from %s", t->ip);
-    handle_client(t->client_fd, t->file_fd);
+    setsockopt(t->client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    syslog(LOG_INFO, "Accepted connection from %s", t->ip);
+    handle_client(t->client_fd);
     close(t->client_fd);
     syslog(LOG_INFO, "Closed connection from %s", t->ip);
 
@@ -235,14 +256,15 @@ static void *client_thread_fn(void *arg)
     return NULL;
 }
 
-static void* timestamp_thread(void* arg)
+#if !USE_AESD_CHAR_DEVICE
+static void *timestamp_thread(void *arg)
 {
-    int file_fd = *(int *)arg;
-    
-    while (!g_exit_requested) 
+    (void)arg;
+
+    while (!g_exit_requested)
     {
         for (int i = 0; i < 10 && !g_exit_requested; i++)
-            sleep(1);		/* 1s steps to shutdown is not delayed by 10s */
+            sleep(1);                   /* 1s steps so shutdown is not delayed by 10s */
 
         if (g_exit_requested)
             break;
@@ -256,23 +278,30 @@ static void* timestamp_thread(void* arg)
             continue;
 
         pthread_mutex_lock(&g_file_mutex);
-        if (write_all(file_fd, line, n) == -1)
-            syslog(LOG_ERR, "timestampe write failed: %s", strerror(errno));
+        int fd = open(DATA_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd == -1)
+            syslog(LOG_ERR, "open %s: %s", DATA_FILE, strerror(errno));
+        else
+        {
+            if (write_all(fd, line, n) == -1)
+                syslog(LOG_ERR, "write failed: %s", strerror(errno));
+            close(fd);
+        }
         pthread_mutex_unlock(&g_file_mutex);
     }
-
     return NULL;
 }
+#endif
 
-/* Join finished up threads (or all of them) and free their list entries */
+/* Join finished threads (or all of them) and free their list entries */
 static void reap_threads(struct thread_list *list, bool all)
 {
     struct client_thread *t = SLIST_FIRST(list);
 
-    while (t != NULL) 
+    while (t != NULL)
     {
         struct client_thread *next = SLIST_NEXT(t, entries);
-        if ( all || atomic_load(&t->done))
+        if (all || atomic_load(&t->done))
         {
             pthread_join(t->tid, NULL);
             SLIST_REMOVE(list, t, client_thread, entries);
@@ -282,23 +311,22 @@ static void reap_threads(struct thread_list *list, bool all)
     }
 }
 
-static int daemonize(void) 
+static int daemonize(void)
 {
     pid_t pId = fork();
-    if ( pId < 0 )
+    if (pId < 0)
         return -1;
 
-    if ( pId > 0 ) 
+    if (pId > 0)
         _exit(0);
 
     /* Child Process - Daemon */
     pid_t sId = setsid();
-    if (sId == -1 )
+    if (sId == -1)
         return -1;
 
     if (chdir("/") == -1)
         return -1;
-
 
     int devnull = open("/dev/null", O_RDWR);
     if (devnull == -1)
@@ -313,24 +341,21 @@ static int daemonize(void)
     return 0;
 }
 
-
-
-int main(int argc, char* argv[])
+int main(int argc, char *argv[])
 {
     int ret = 0;
     int server_fd = -1;
-    int file_fd = -1;
 
     int cli_opt;
     int daemon_mode = 0;
 
-    while ( (cli_opt = getopt(argc, argv, "d")) != -1 ) 
+    while ((cli_opt = getopt(argc, argv, "d")) != -1)
     {
-        if ( cli_opt == 'd' ) 
+        if (cli_opt == 'd')
         {
             daemon_mode = 1;
         }
-        else 
+        else
         {
             fprintf(stderr, "Usage: %s [-d]\n", argv[0]);
             return -1;
@@ -344,7 +369,7 @@ int main(int argc, char* argv[])
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1) 
+    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1)
     {
         syslog(LOG_ERR, "sigaction failed: %s", strerror(errno));
         closelog();
@@ -372,7 +397,7 @@ int main(int argc, char* argv[])
     hints.ai_flags    = AI_PASSIVE;     /* bind to 0.0.0.0, not loopback */
 
     int rc = getaddrinfo(NULL, PORT, &hints, &result);
-    if (rc != 0) 
+    if (rc != 0)
     {
         syslog(LOG_ERR, "getaddrinfo: %s", gai_strerror(rc));
         closelog();
@@ -380,7 +405,7 @@ int main(int argc, char* argv[])
     }
 
     server_fd = socket(result->ai_family, result->ai_socktype, result->ai_protocol);
-    if (server_fd == -1) 
+    if (server_fd == -1)
     {
         syslog(LOG_ERR, "socket: %s", strerror(errno));
         freeaddrinfo(result);
@@ -391,7 +416,7 @@ int main(int argc, char* argv[])
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    if (bind(server_fd, result->ai_addr, result->ai_addrlen) == -1) 
+    if (bind(server_fd, result->ai_addr, result->ai_addrlen) == -1)
     {
         syslog(LOG_ERR, "bind: %s", strerror(errno));
         freeaddrinfo(result);
@@ -401,7 +426,7 @@ int main(int argc, char* argv[])
     }
     freeaddrinfo(result);
 
-    if (listen(server_fd, BACKLOG) == -1) 
+    if (listen(server_fd, BACKLOG) == -1)
     {
         syslog(LOG_ERR, "listen: %s", strerror(errno));
         close(server_fd);
@@ -409,9 +434,8 @@ int main(int argc, char* argv[])
         return -1;
     }
 
-    /* If daemon mode, fork process */
-    /* AFTER BIND and LISTEN to make move to background safe */
-    if ( daemon_mode && daemonize() == -1 ) 
+    /* AFTER bind and listen, so moving to the background is safe */
+    if (daemon_mode && daemonize() == -1)
     {
         syslog(LOG_ERR, "failed to daemonize");
         close(server_fd);
@@ -419,33 +443,23 @@ int main(int argc, char* argv[])
         return -1;
     }
 
-
-    /* O_APPEND: every write() lands at the end, regardless of lseek() used for reading */
-    file_fd = open(DATA_FILE, O_RDWR | O_CREAT | O_APPEND, 0644);
-    if (file_fd == -1) 
-    {
-        syslog(LOG_ERR, "open %s: %s", DATA_FILE, strerror(errno));
-        close(server_fd);
-        closelog();
-        return -1;
-    }
-
+#if !USE_AESD_CHAR_DEVICE
     pthread_t timer_tid;
-    if (pthread_create(&timer_tid, NULL, timestamp_thread, &file_fd) != 0) 
+    if (pthread_create(&timer_tid, NULL, timestamp_thread, NULL) != 0)
     {
         syslog(LOG_ERR, "failed to start timestamp thread");
-        close(file_fd);
         close(server_fd);
         unlink(DATA_FILE);
         closelog();
         return -1;
     }
+#endif
 
     struct thread_list threads = SLIST_HEAD_INITIALIZER(threads);
     struct pollfd pfd = { .fd = server_fd, .events = POLLIN };
     const struct timespec timeout = { .tv_sec = 1, .tv_nsec = 0 };
 
-    while (!g_exit_requested) 
+    while (!g_exit_requested)
     {
         /* ppoll atomically unblocks SIGINT/SIGTERM while waiting: no lost-signal race */
         int pr = ppoll(&pfd, 1, &timeout, &orig_mask);
@@ -453,7 +467,7 @@ int main(int argc, char* argv[])
 
         if (pr == 0)
             continue;
-        if (pr == -1) 
+        if (pr == -1)
         {
             if (errno == EINTR)
                 continue;
@@ -465,7 +479,7 @@ int main(int argc, char* argv[])
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof(peer);
         int client_fd = accept(server_fd, (struct sockaddr *)&peer, &peer_len);
-        if (client_fd == -1) 
+        if (client_fd == -1)
         {
             if (errno == EINTR || errno == ECONNABORTED)
                 continue;
@@ -475,17 +489,16 @@ int main(int argc, char* argv[])
         }
 
         struct client_thread *t = calloc(1, sizeof(*t));
-        if (t == NULL) 
+        if (t == NULL)
         {
             syslog(LOG_ERR, "calloc failed, dropping connection");
             close(client_fd);
             continue;
         }
         t->client_fd = client_fd;
-        t->file_fd = file_fd;
         inet_ntop(AF_INET, &peer.sin_addr, t->ip, sizeof(t->ip));
 
-        if (pthread_create(&t->tid, NULL, client_thread_fn, t) != 0) 
+        if (pthread_create(&t->tid, NULL, client_thread_fn, t) != 0)
         {
             syslog(LOG_ERR, "pthread_create failed");
             close(client_fd);
@@ -500,11 +513,14 @@ int main(int argc, char* argv[])
     g_exit_requested = 1;               /* also covers the error-exit path */
 
     reap_threads(&threads, true);       /* join every client thread */
+#if !USE_AESD_CHAR_DEVICE
     pthread_join(timer_tid, NULL);
+#endif
 
-    close(file_fd);
     close(server_fd);
-    unlink(DATA_FILE);
+#if !USE_AESD_CHAR_DEVICE
+    unlink(DATA_FILE);                  /* never remove /dev/aesdchar */
+#endif
     closelog();
 
     return ret;
