@@ -8,7 +8,8 @@
 #include <linux/string.h>    /* memset, memchr */
 #include <linux/uaccess.h>   /* copy_to_user, copy_from_user */
 #include <linux/errno.h>
-#include "aesdchar.h"
+#include "aesdchar.h"        /* Helper file for circular buffer */
+#include "aesd_ioctl.h"      /* Helper file for IOCTL functionality */
 
 int aesd_major = 0; // use dynamic major
 int aesd_minor = 0;
@@ -127,13 +128,94 @@ out:
     return retval;
 }
 
+static loff_t aesd_total_size(struct aesd_dev *dev)
+{
+	struct aesd_buffer_entry *entry;
+	uint8_t index;
+	loff_t total = 0;
+	
+	AESD_CIRCULAR_BUFFER_FOREACH(entry, &dev->circular_buffer, index) {
+		total += entry->size;
+	}
+	return total;
+}
+
 struct file_operations aesd_fops = {
     .owner   = THIS_MODULE,
     .read    = aesd_read,
     .write   = aesd_write,
     .open    = aesd_open,
     .release = aesd_release,
+    .llseek  = aesd_llseek,
+    .ioctl   = aesd_ioctl,
 };
+
+loff_t aesd_llseek(struct file* fp, loff_t offset, int whence)
+{
+	struct aesd_dev *dev = fp->private_data;
+	loff_t newpos;
+	
+	if(mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
+		
+	/* handles SEEK_SET, SEEK_CUR, SEEK_END, rejects position outside range
+	* With -EINVAL, and updates f_pos on success */
+	newpos = fixed_size_llseek(fp, offset, whence, aesd_total_size(dev));
+	
+	mutex_unlock(&dev->lock));
+	return newpos;
+}
+
+long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct aesd_dev *dev = filp->private_data;
+	struct aesd_circular_buffer *cb = &dev->circular_buffer;
+	struct aesd_seekto seekto;
+	unsigned int stored, i;
+	loff_t newpos = 0;
+	long retval = 0;
+	
+	if (_IOC_TYPE(cmd) != AESD_IOC_MAGIC || _IOC_NR(cmd) > AESDCHAR_IOC_MAXNR)
+		return -ENOTTY;
+		
+	switch (cmd)
+	{
+	case AESDCHAR_IOCSEEKTO:
+		if(copy_from_user(&seekto, (const void __user*)arg, sizeof(seekto)))
+			return -EFAULT;
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+			
+		/* Num of currently stored commands */
+		stored = cb->full ? AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED : 
+							(cb->in_offs + AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED - cb->out_offs) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+		
+		if (seekto.write_cmd >= stored >= stored || seekto.write_cmd_offset >= cb->entry[(cb->out_offs + seekto.write_cmd) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED].size)
+		{
+			retval = -EINVAL;
+		}
+		else
+		{
+			/* bytes of all commands before the target, then the offset inside it */
+			for (i = 0; i < seekto.write_cmd; i++)
+			{
+				newpos += cb->entry[
+					(cb->out_offs + i) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED
+				].size;
+			}
+			newpos += seekto.write_cmd_offset;
+			filp->f_pos = newpos;
+		}
+		
+		mutex_unlock(&dev->lock);
+		break;
+	
+	default:
+		return -ENOTTY;
+	}
+	return retval;	
+}
+
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
 {

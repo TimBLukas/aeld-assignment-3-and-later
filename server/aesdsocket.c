@@ -19,6 +19,8 @@
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
+#include "../aesd-char-driver/aesd_ioctl.h"
+#include <sys/ioctl.h>
 
 #define PORT        "9000"
 #define BACKLOG     10
@@ -111,6 +113,59 @@ static int buf_append(char **buf, size_t *len, size_t *cap,
     return 0;
 }
 
+/* Process IOCSEEKTO command */
+static int process_seekto(int client_fd, const char *packet)
+{
+	struct aesd_seekto seekto;
+	char chunk[CHUNK_SIZE];
+	int fd;
+	int rc = -1;
+	
+	if (sscanf(packet, "AESDCHAR_IOCSEEKTO:%u,%u", &seekto.write_cmd, &seekto.write_cmd_offset) != 2) 
+	{
+		return -1;
+	}
+	
+	fd = open(DATA_FILE, O_RDONLY);
+	if (fd == -1) 
+	{
+		syslog(LOG_ERR, "Open %s: %s", DATA_FILE, strerror(errno));
+		return -1;
+	}
+	
+	if (ioctl(fd, AESDCHAR_IOCSEEKTO, &seekto) == -1) 
+	{
+		syslog(LOG_ERR, "ioctl failed: %s", strerror(errno));
+		goto cleanup;
+	}
+	
+	for (;;) 
+	{
+		ssize_t n = read(fd, chunk, sizeof(chunk));
+		
+		if (n < 0)
+		{
+			if(errno == EINTR)
+				continue;
+				
+			syslog(LOG_ERR, "read failed: %s", strerror(errno));
+			goto cleanup;
+		}
+		if (n == 0)
+		{
+			break;
+		}
+		
+		if (send_all(client_fd, chunk, (size_t)n) == -1)
+			goto cleanup;
+	}
+	rc = 0;
+	
+cleanup:
+	close(fd);
+	return rc;
+}
+
 /* Store one packet, then send the entire stored history back to the client */
 static int process_packet(int client_fd, const char *packet, size_t len)
 {
@@ -123,6 +178,13 @@ static int process_packet(int client_fd, const char *packet, size_t len)
     pthread_mutex_lock(&g_file_mutex);
 
 #if USE_AESD_CHAR_DEVICE
+	if (strncmp(packet, "AESDCHAR_IOCSEEKTO:", 19) == 0)
+	{
+		rc = process_seekto(client_fd, packet);
+		pthread_mutex_unlock(&g_file_mutex);
+		return rc;
+	}
+	
     fd = open(DATA_FILE, O_RDWR);                   /* fresh fd => f_pos starts at 0 */
 #else
     fd = open(DATA_FILE, O_RDWR | O_CREAT | O_APPEND, 0644);
