@@ -188,7 +188,7 @@ static long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
     loff_t newpos = 0;
     long retval = 0;
 
-    if (_IOC_TYPE(cmd) != AESDCHAR_IOC_MAGIC ||
+    if (_IOC_TYPE(cmd) != AESD_IOC_MAGIC ||
         _IOC_NR(cmd) > AESDCHAR_IOC_MAXNR)
         return -ENOTTY;
 
